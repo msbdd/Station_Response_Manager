@@ -27,6 +27,16 @@ StationXML is a great format for managing station metadata — but editing it ma
 
 Optimized primarily for graphical interface users, this project emphasizes intuitive usability and straightforward design over complex technical requirements. In a nutshell, that’s just a polite way of saying it’s another text editor made specifically for StationXML files. Okay, it also has a miniSEED reader, so maybe it's slightly more than a text editor, but we still keep things simple.
 
+We don't have active users yet, so any [bug reports](https://github.com/msbdd/Station_Response_Manager/issues) and test results would be highly appreciated!
+
+Please use it with care: keep backups and check the output (the built-in diff should help with that).
+
+## Citation
+
+If you like this project or use it in your work, feel free to cite it. It was presented at AGU26.
+
+DOI: pending (this is a placeholder for it).
+
 ## Dependencies and attribution
 
 ### Core libraries
