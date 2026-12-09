@@ -16,7 +16,18 @@ from obspy import UTCDateTime
 from obspy.core.inventory import Station, Channel
 from obspy.core.inventory.response import Response
 from obspy.core.inventory.util import Equipment
-from SRM_core.instrumentation import stated_name
+from SRM_core.instrumentation import (
+    DETECTED,
+    ROLES,
+    apply_pick,
+    classify_pick,
+    detected_equipment,
+    resolve_instruments,
+    stated_name,
+)
+from SRM_gui.instrument_ui import (
+    clear_entry_style, entry_tooltip, style_entry,
+)
 from SRM_gui.validation_ui import (
     build_issue_items, flag_issue, has_issue_flag,
 )
@@ -241,7 +252,8 @@ class ExplorerTab(QWidget):
 
     def reveal(self, ref):
         """Select and scroll to the row of ``ref``, a ("station", sta) or
-        ("channel", chan) tuple taken from another view of this inventory.
+        ("channel", chan) tuple taken from another view of this inventory,
+        or an instrument's ("equipment"|"detected", chan, attr) row.
 
         Matched by identity rather than by code (as navigate_to does), so
         the right block is found even when epochs share a code. A row the
@@ -345,20 +357,82 @@ class ExplorerTab(QWidget):
             return ref[1], ref[2]
         return None
 
+    def _detected_entries(self, chan):
+        """``{Channel attribute: entry}`` for each instrument the NRL
+        detects on ``chan`` where its StationXML names none. A host
+        without an NRL index (a bare harness) detects nothing."""
+        nrl_index = getattr(self.main_window, "nrl_index", None)
+        if nrl_index is None:
+            return {}
+        try:
+            entries = resolve_instruments(nrl_index, chan.response, chan)
+        except Exception:
+            # Detection only adds hints: a failure in it must not cost
+            # the user the tree they edit in.
+            logger.exception("Instrument detection failed for %s",
+                             getattr(chan, "code", "?"))
+            return {}
+        attrs = dict(ROLES)
+        return {attrs[entry.role]: entry for entry in entries
+                if entry.source == DETECTED}
+
     def _add_equipment_nodes(self, chan_item, chan):
+        detected = self._detected_entries(chan)
         for attr, label in self._EQUIPMENT_NODES:
             equipment = getattr(chan, attr, None)
             if equipment is None:
+                entry = detected.get(attr)
+                if entry is not None:
+                    # In the element's place: what the NRL detects, for a
+                    # double-click to write into the file.
+                    row = QTreeWidgetItem(chan_item, [label, ""])
+                    row.setData(0, Qt.UserRole, ("detected", chan, attr))
+                    self._show_detected(row, entry, attr)
                 continue
-            node = QTreeWidgetItem(
-                chan_item, [label, stated_name(equipment) or ""]
-            )
+            node = QTreeWidgetItem(chan_item, [label, ""])
             node.setData(0, Qt.UserRole, ("equipment", chan, attr))
+            self._show_equipment_summary(node, chan, attr, detected)
             self.add_object_fields(node, equipment)
 
+    def _show_detected(self, row, entry, attr):
+        """Show ``entry``, a detected instrument, on ``row``: italic in its
+        role colour like every view's detections, with what the detection
+        rests on and what a double-click does."""
+        element = dict(self._EQUIPMENT_NODES)[attr]
+        row.setText(1, f"{entry.name} (detected)")
+        style_entry(row, entry, (0, 1))
+        if detected_equipment(entry.role, entry.detection) is not None:
+            hint = (f"Double-click to write it into the StationXML as "
+                    f"<{element}> and edit its model.")
+        else:
+            hint = ("Only the NRL's GenericUnity entries match: unity "
+                    "placeholders, which name no instrument to write.")
+        tooltip = f"{entry_tooltip(entry)}\n\n{hint}"
+        for col in (0, 1):
+            row.setToolTip(col, tooltip)
+
+    def _show_equipment_summary(self, node, chan, attr, detected=None):
+        """An instrument node shows the name its element states; one that
+        names none (a serial number or dates only) shows what the NRL
+        detects instead, if anything. ``detected`` is the channel's
+        ``_detected_entries`` when the caller already has them."""
+        name = stated_name(getattr(chan, attr, None))
+        entry = None
+        if name is None:
+            if detected is None:
+                detected = self._detected_entries(chan)
+            entry = detected.get(attr)
+        if entry is not None:
+            self._show_detected(node, entry, attr)
+            return
+        node.setText(1, name or "")
+        clear_entry_style(node, (0, 1))
+        for col in (0, 1):
+            node.setToolTip(col, "")
+
     def _refresh_equipment_summary(self, node):
-        """An instrument node shows the name its element states; re-read
-        it after one of the element's fields changed."""
+        """Re-read an instrument node's summary after one of its element's
+        fields changed."""
         equipment_ref = self._equipment_ref(node)
         if equipment_ref is None:
             return
@@ -368,9 +442,70 @@ class ExplorerTab(QWidget):
         was = self._suppress_edits
         self._suppress_edits = True
         try:
-            node.setText(1, stated_name(getattr(chan, attr, None)) or "")
+            self._show_equipment_summary(node, chan, attr)
         finally:
             self._suppress_edits = was
+
+    def _detected_target(self, item):
+        """``(channel, attr)`` when ``item`` shows a detected instrument a
+        double-click writes: a detected row, or the node of an element
+        that names no model. Else None."""
+        ref = item.data(0, Qt.UserRole) if item is not None else None
+        if not (isinstance(ref, tuple) and len(ref) == 3
+                and isinstance(ref[0], str)):
+            return None
+        tag, chan, attr = ref
+        if tag == "detected":
+            return chan, attr
+        if (tag == "equipment"
+                and stated_name(getattr(chan, attr, None)) is None
+                and attr in self._detected_entries(chan)):
+            return chan, attr
+        return None
+
+    def write_detected_instrument(self, chan, attr):
+        """Write what the NRL detects as ``chan``'s ``attr`` instrument into
+        the StationXML, then open its model line for editing: a detection
+        is a starting point, often a family to narrow down to one model.
+
+        Only an instrument the file leaves unnamed is written. An absent
+        element is created; a nameless one (serial number or dates only)
+        is named in place and keeps everything it states. Escape leaves
+        the detected text written, and one undo takes the write back."""
+        entry = self._detected_entries(chan).get(attr)
+        picked = (detected_equipment(entry.role, entry.detection)
+                  if entry is not None else None)
+        if entry is not None and picked is None:
+            element = dict(self._EQUIPMENT_NODES)[attr]
+            QMessageBox.information(
+                self, "Nothing to Write",
+                "The response matches only the NRL's GenericUnity "
+                "entries: unity placeholders used when the real instrument "
+                "is unknown. They name no instrument, so nothing was "
+                f"written.\n\nAdd the <{element}> with New on the channel "
+                "if you know the instrument."
+            )
+            return
+        if picked is None or classify_pick(chan, attr, picked) != "fill":
+            # A stale row: the channel names this instrument by now. A
+            # stated instrument is never replaced from a detection.
+            self.populate_tree(self.current_inventory)
+            return
+        edits = apply_pick(chan, attr, picked)
+        if not edits:
+            return
+        self._push_undo(("edit_many", edits))
+        self.populate_tree(self.current_inventory)
+        element = getattr(chan, attr, None)
+        row = self._item_index.get((id(element), "model"))
+        if row is None:
+            return
+        self._show_despite_filters(row)
+        self._focus_tree_item(row)
+        # Opened from inside the double-click: the rebuild above has
+        # destroyed the clicked row, so Qt's own double-click handling
+        # stops at its invalidated index and leaves this editor open.
+        self.tree.editItem(row, 1)
 
     def _find_header_item(self, item):
         # Walk up to the nearest Network/Station/Channel/instrument header
@@ -1073,6 +1208,10 @@ class ExplorerTab(QWidget):
             self._suppress_edits = False
 
     def handle_tree_double_click(self, item, column):
+        target = self._detected_target(item)
+        if target is not None:
+            self.write_detected_instrument(*target)
+            return
         data = item.data(0, Qt.UserRole)
         if data and isinstance(data, tuple) and data[0] == "response":
             response = data[1]
@@ -1240,6 +1379,10 @@ class ExplorerTab(QWidget):
             _, obj, attr, old_value = op
             setattr(obj, attr, old_value)
             return ("field", obj, attr, old_value)
+        if tag == "edit_many":
+            for obj, attr, old_value in reversed(op[1]):
+                setattr(obj, attr, old_value)
+            return ("structural",)
         return ("structural",)
 
     def _capture_forward(self, op):
@@ -1247,6 +1390,8 @@ class ExplorerTab(QWidget):
         # it. Structural ops already carry the object and index.
         if op[0] in ("edit", "add_field", "delete_field"):
             return getattr(op[1], op[2], None)
+        if op[0] == "edit_many":
+            return [getattr(obj, attr, None) for obj, attr, _old in op[1]]
         return None
 
     def _apply_forward(self, op, captured):
@@ -1285,6 +1430,12 @@ class ExplorerTab(QWidget):
         if tag == "delete_field":
             _, obj, attr, _old = op
             setattr(obj, attr, None)
+            return ("structural",)
+        if tag == "edit_many":
+            # Redo puts back the very objects undo took away (a created
+            # element included), so later edits on them stay live.
+            for (obj, attr, _old), value in zip(op[1], captured):
+                setattr(obj, attr, value)
             return ("structural",)
         return ("structural",)
 

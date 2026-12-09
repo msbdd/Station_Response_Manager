@@ -1,10 +1,11 @@
 """Shared rendering of a channel's instruments in tree views.
 
-The Manager tree and the Response tab show the same entries, built by
-SRM_core.instrumentation: what the StationXML states, else what the NRL
-index detects from the response. Detected rows are italic and say so;
-stated rows are upright. The rows carry no edit role data, so the
-editors' inline editing and deletion machinery ignore them.
+The Manager tree shows the entries built by SRM_core.instrumentation:
+what the StationXML states, else what the NRL index detects from the
+response. Detected rows are italic and say so; stated rows are upright.
+The Response tab shows both sides of each instrument, to compare them.
+The rows carry no edit role data, so the editors' inline editing and
+deletion machinery ignore them.
 """
 from PyQt5.QtWidgets import QTreeWidgetItem
 from PyQt5.QtGui import QColor, QBrush
@@ -17,7 +18,10 @@ from SRM_core.instrumentation import (
     UNNAMED,
     candidates_tooltip,
     equipment_fields,
+    instrument_sides,
+    is_placeholder_serial,
     resolve_instruments,
+    stated_name,
 )
 
 SENSOR_COLOR = "#2e7d32"
@@ -43,15 +47,6 @@ _ELEMENT = {
     "sensor": "<Sensor>", "datalogger": "<DataLogger>",
     "preamplifier": "<PreAmplifier>",
 }
-
-
-def serial_text(entry):
-    """The serial number as displayed, with a placeholder marked."""
-    if not entry.serial:
-        return ""
-    if entry.serial_placeholder:
-        return f"{entry.serial} (placeholder)"
-    return entry.serial
 
 
 def entry_tooltip(entry):
@@ -83,7 +78,7 @@ def entry_tooltip(entry):
     return "\n".join(lines)
 
 
-def _style(item, entry, columns):
+def style_entry(item, entry, columns):
     color = MUTED_COLOR if entry.source == UNNAMED else _ROLE_COLOR[
         entry.role]
     for col in columns:
@@ -92,6 +87,15 @@ def _style(item, entry, columns):
             font = item.font(col)
             font.setItalic(True)
             item.setFont(col, font)
+
+
+def clear_entry_style(item, columns):
+    """Undo ``style_entry``: the default colour, upright."""
+    for col in columns:
+        item.setForeground(col, QBrush())
+        font = item.font(col)
+        font.setItalic(False)
+        item.setFont(col, font)
 
 
 def instrument_rows(nrl_index, response, channel=None):
@@ -110,64 +114,88 @@ def instrument_rows(nrl_index, response, channel=None):
             text += f" · S/N {entry.serial}"
         item = QTreeWidgetItem([text])
         item.setData(0, Qt.UserRole, ("instrument", entry))
-        _style(item, entry, (0,))
+        style_entry(item, entry, (0,))
         item.setFlags(item.flags() & ~Qt.ItemIsSelectable)
         item.setToolTip(0, entry_tooltip(entry))
         rows.append(item)
     return rows
 
 
+_PLACEHOLDER_TIP = ("A placeholder, not a real serial number")
+
+
+def _row(parent, label, value, color=None, italic=False, tooltip=None):
+    row = QTreeWidgetItem(parent, [label, value])
+    for col in (0, 1):
+        if color:
+            row.setForeground(col, QBrush(QColor(color)))
+        if italic:
+            font = row.font(col)
+            font.setItalic(True)
+            row.setFont(col, font)
+        if tooltip:
+            row.setToolTip(col, tooltip)
+    return row
+
+
+def _file_row(parent, side):
+    element = _ELEMENT[side.role]
+    if side.equipment is None:
+        _row(parent, "In the file", "none", MUTED_COLOR,
+             tooltip=f"The channel has no {element}.")
+        return
+    name = stated_name(side.equipment)
+    row = _row(parent, "In the file", name or NOT_STATED,
+               _ROLE_COLOR[side.role] if name else MUTED_COLOR,
+               tooltip=f"Stated in the StationXML {element}.")
+    placeholder = is_placeholder_serial(side.equipment.serial_number)
+    for label, text in equipment_fields(side.equipment):
+        if label == "Serial number" and placeholder:
+            _row(row, label, text, MUTED_COLOR, tooltip=_PLACEHOLDER_TIP)
+        else:
+            _row(row, label, text)
+
+
+def _detection_row(parent, side, nrl_index):
+    if side.detected:
+        _row(parent, "NRL detection", f"{side.detected} (detected)",
+             _ROLE_COLOR[side.role], italic=True,
+             tooltip=candidates_tooltip(side.role, side.detection))
+    elif side.role == "preamplifier":
+        _row(parent, "NRL detection", "not detected", MUTED_COLOR,
+             tooltip="The NRL index folds pre-amplifiers into the "
+                     "digitizer.")
+    elif nrl_index is None or not getattr(nrl_index, "is_loaded", True):
+        _row(parent, "NRL detection", "NRL not loaded", MUTED_COLOR)
+    else:
+        _row(parent, "NRL detection", "no match", MUTED_COLOR,
+             tooltip="The response matches no NRL entry.")
+
+
 def instrument_group(nrl_index, response, channel=None):
-    """The Response tab's two-column "Instrumentation" group, or None when
-    no instrument is known. Add it to the tree, then call
-    ``expand_group``: Qt ignores expansion of an item not yet in a view."""
-    entries = resolve_instruments(nrl_index, response, channel)
-    if not entries:
+    """The Response tab's "Instrumentation" group: for each instrument,
+    what the file states and what the NRL detects; None when nothing is
+    known. Add it to the tree, then call ``expand_group``: Qt ignores
+    expansion of an item not yet in a view."""
+    sides = instrument_sides(nrl_index, response, channel)
+    if not sides:
         return None
     group = QTreeWidgetItem(["Instrumentation", ""])
     group.setForeground(0, QBrush(QColor(SENSOR_COLOR)))
     font = group.font(0)
     font.setBold(True)
     group.setFont(0, font)
-
-    for entry in entries:
-        value = entry.name or NOT_STATED
-        if entry.source == DETECTED:
-            value += " (detected)"
-        row = QTreeWidgetItem(group, [ROLE_LABEL[entry.role], value])
-        _style(row, entry, (0, 1))
-        tooltip = entry_tooltip(entry)
-        row.setToolTip(0, tooltip)
-        row.setToolTip(1, tooltip)
-
-        if entry.serial:
-            sn = QTreeWidgetItem(row, ["Serial number", serial_text(entry)])
-            if entry.serial_placeholder:
-                for col in (0, 1):
-                    sn.setForeground(col, QBrush(QColor(MUTED_COLOR)))
-                    sn.setToolTip(col, "A placeholder, not a real serial "
-                                       "number (SeisComP writes xxxx/yyyy "
-                                       "for unknown ones).")
-        if entry.nrl_match:
-            match = QTreeWidgetItem(
-                row, ["NRL match", f"{entry.nrl_match} (detected)"]
-            )
-            for col in (0, 1):
-                match.setForeground(
-                    col, QBrush(QColor(_ROLE_COLOR[entry.role])))
-                font = match.font(col)
-                font.setItalic(True)
-                match.setFont(col, font)
-                match.setToolTip(
-                    col,
-                    candidates_tooltip(entry.role, entry.detection)
-                    or "What the response matches in the NRL; shown for "
-                       "comparison only.",
-                )
+    for side in sides:
+        role_row = QTreeWidgetItem(group, [ROLE_LABEL[side.role], ""])
+        role_row.setForeground(0, QBrush(QColor(_ROLE_COLOR[side.role])))
+        # Without a channel there is no file side to show.
+        if channel is not None:
+            _file_row(role_row, side)
+        _detection_row(role_row, side, nrl_index)
     return group
 
 
 def expand_group(group):
     group.setExpanded(True)
     for i in range(group.childCount()):
-        group.child(i).setExpanded(True)
+        expand_group(group.child(i))

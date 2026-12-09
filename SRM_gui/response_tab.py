@@ -164,6 +164,11 @@ class ResponseTab(QWidget):
         self._suppress_edits = False
         self._field_index = {}
         self._pz_index = {}
+        # The stage tree's "Instrumentation" group, if it has one: it shows
+        # the channel's instruments, which other views edit (see
+        # mark_stale).
+        self._instrument_group = None
+        self._stale = False
         self._rebuild_stage_baseline_map(self.response)
         self.response_layout = QVBoxLayout(self)
         self.load_response_editor(self.response)
@@ -400,12 +405,15 @@ class ResponseTab(QWidget):
         self.stage_tree.clear()
         self._field_index = {}
         self._pz_index = {}
+        # Cleared first: clear() above deleted the old group's item.
+        self._instrument_group = None
         group = instrument_group(
             self.main_window.nrl_index, response, self.channel
         )
         if group is not None:
             self.stage_tree.addTopLevelItem(group)
             expand_group(group)
+            self._instrument_group = group
 
         baseline_sens = (
             self.original_response.instrument_sensitivity
@@ -514,6 +522,52 @@ class ResponseTab(QWidget):
                     self._pz_index[(id(stage), "zero", j)] = zero_item
 
         self._add_validation_section(response)
+
+    def mark_stale(self):
+        """Another view edited the inventory: the channel's instruments
+        may have changed (the Explorer writes and edits them), so the
+        Instrumentation group is re-read when this tab is next shown.
+        The response itself is only edited here."""
+        self._stale = True
+        if self.isVisible():
+            self._refresh_if_stale()
+
+    def _refresh_if_stale(self):
+        if not self._stale:
+            return
+        self._stale = False
+        self._refresh_instrument_group()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._refresh_if_stale()
+
+    def _refresh_instrument_group(self):
+        """Swap in a freshly built Instrumentation group, leaving the rest
+        of the tree (and the stages the user expanded) as it is."""
+        tree = self.stage_tree
+        was = self._suppress_edits
+        self._suppress_edits = True
+        try:
+            old, self._instrument_group = self._instrument_group, None
+            if old is not None:
+                index = tree.indexOfTopLevelItem(old)
+                if index >= 0:
+                    tree.takeTopLevelItem(index)
+            group = instrument_group(
+                self.main_window.nrl_index, self.selected_response,
+                self.channel,
+            )
+            if group is not None:
+                tree.insertTopLevelItem(0, group)
+                expand_group(group)
+                self._instrument_group = group
+        except Exception:
+            # This runs from showEvent, where an escaping exception would
+            # abort the whole application under PyQt5.
+            logger.exception("Refreshing the instrument rows failed")
+        finally:
+            self._suppress_edits = was
 
     def _add_validation_section(self, response):
         issues = validate_response(response)

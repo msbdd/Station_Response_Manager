@@ -73,6 +73,8 @@ In Explorer:
 	- Filter by network/station.
 	- Property filter.
 - Use New/Delete to add or remove fields/items.
+- Italic "(detected)" Sensor/DataLogger rows are instruments the file doesn't name, guessed from the response by the NRL. Double-click one to write it into the file: its model line opens for editing, so you can correct the guess (a family of models is narrowed down to the right one). Undo takes it back.
+	- In the Manager tree, double-clicking a "(detected)" row opens the Explorer on it.
 - Double-click the Response node under a channel to open the Response editor tab.
 
 ## 6. Response Tab

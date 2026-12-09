@@ -274,11 +274,17 @@ class MainWindow(QMainWindow):
         if source is not self.manager_tab:
             self.manager_tab.mark_stale()
         for key, widget in self.open_tabs.items():
-            if key[0] != "explorer" or not isinstance(widget, ExplorerTab):
-                continue
             if widget is source:
                 continue
-            if filepath is None or widget.filepath == filepath:
+            if key[0] == "explorer" and isinstance(widget, ExplorerTab):
+                path = widget.filepath
+            elif key[0] == "response" and isinstance(widget, ResponseTab):
+                # Its Instrumentation group shows the channel's
+                # instruments, which an Explorer can write or edit.
+                path = getattr(widget.explorer_tab, "filepath", None)
+            else:
+                continue
+            if filepath is None or path is None or path == filepath:
                 widget.mark_stale()
 
     def _on_issues_only_toggled(self, on):

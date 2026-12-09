@@ -206,17 +206,15 @@ def _by_name(models):
     return sorted(models, key=lambda m: (m[0].casefold(), m[1].casefold()))
 
 
-def _family_label(models):
-    """'Quanterra Q330Mplus / Q330Splus'; past three models, variants fold
-    and the rest is counted: 'Nanometrics Centaur / EuropaT / Meridian +3
-    more (10 models)'."""
+def _family_label(models, name_makers=True):
     models = _by_name(models)
     items = models if len(models) <= _LISTED else _fold(models)
     shown = items[:_LISTED]
     parts, previous = [], None
     for maker, model in shown:
         # The maker is named once per run of its models.
-        parts.append(model if maker == previous else f"{maker} {model}")
+        named = name_makers and maker != previous
+        parts.append(f"{maker} {model}" if named else model)
         previous = maker
     text = " / ".join(parts)
     if len(items) > _LISTED:
@@ -322,6 +320,29 @@ def resolve_instruments(nrl_index, response, channel=None):
     return entries
 
 
+@dataclass
+class InstrumentSides:
+    role: str
+    # The channel's element for the role, if it has one.
+    equipment: Optional[Equipment]
+    detected: Optional[str]
+    detection: Optional[DetectionResult] = None
+
+
+def instrument_sides(nrl_index, response, channel=None):
+    """What the file states and what the NRL detects, side by side, for
+    each instrument that has either."""
+    detection = _detect(nrl_index, response)
+    sides = []
+    for role, attr in ROLES:
+        equipment = getattr(channel, attr, None)
+        detected = detected_text(role, detection)
+        if equipment is not None or detected is not None:
+            sides.append(InstrumentSides(role, equipment, detected,
+                                         detection))
+    return sides
+
+
 def nrl_pick_equipment(keys, description=None):
     """The <Sensor>/<DataLogger> for an instrument picked in the NRL, or
     None when the pick names no instrument.
@@ -340,6 +361,23 @@ def nrl_pick_equipment(keys, description=None):
         manufacturer=keys[0], model=keys[1],
         description=_clean(description),
     )
+
+
+def detected_equipment(role, result):
+    _best, candidates, _gain = _detected(role, result)
+    models = [
+        (maker, model) for maker, model in distinct_models(candidates)
+        if _norm(maker) not in _NRL_PLACEHOLDER_MAKERS
+    ]
+    if not models:
+        return None
+    if len(models) == 1:
+        maker, model = models[0]
+        return Equipment(manufacturer=maker, model=model)
+    if len({maker for maker, _model in models}) == 1:
+        return Equipment(manufacturer=models[0][0],
+                         model=_family_label(models, name_makers=False))
+    return Equipment(model=_family_label(models))
 
 
 def classify_pick(channel, attr, picked):

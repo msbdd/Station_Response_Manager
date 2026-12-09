@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (
 )
 from copy import deepcopy
 from SRM_core import fleet
+from SRM_core.instrumentation import ROLES
 from SRM_core.utils import atomic_write_inventory, make_export_inventory
 from PyQt5.QtWebEngineWidgets import QWebEngineView
 from PyQt5.QtWebChannel import QWebChannel
@@ -532,13 +533,18 @@ class ManagerTab(QWidget):
 
     def _reveal_in_explorer(self, item):
         """Open the Explorer of the file holding ``item`` with its station
-        or channel selected. Rows under a channel (⚠ issues, detected
-        instruments) resolve to that channel; a network row keeps its
-        default double-click, expand/collapse."""
+        or channel selected. An instrument row lands on that instrument's
+        row in the channel, where a detected one can be written into the
+        file; other rows under a channel (⚠ issues) resolve to the
+        channel. A network row keeps its default double-click,
+        expand/collapse."""
         ref = None
+        instrument = None
         node = item
         while node is not None:
             data = node.data(0, Qt.UserRole)
+            if data and data[0] == "instrument":
+                instrument = data[1]
             if data and data[0] in ("station", "channel"):
                 ref = (data[0], data[1])
                 break
@@ -557,8 +563,14 @@ class ManagerTab(QWidget):
         if inventory is None:
             return
         explorer = self.main_window.open_explorer_tab(filepath, inventory)
-        if explorer is not None:
-            explorer.reveal(ref)
+        if explorer is None:
+            return
+        if instrument is not None and ref[0] == "channel":
+            attr = dict(ROLES)[instrument.role]
+            if any(explorer.reveal((tag, ref[1], attr))
+                   for tag in ("detected", "equipment")):
+                return
+        explorer.reveal(ref)
 
     def copy_selected_item(self):
         item = self.file_tree.currentItem()
